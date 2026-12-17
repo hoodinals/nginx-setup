@@ -1,22 +1,24 @@
-# Blockdium backend — nginx reverse proxy with TLS
+#!/usr/bin/env bash
+# nginx — static site over HTTPS
 #
-# Purpose: expose the loopback-only API (127.0.0.1:8080) on a TLS subdomain so a
-# hosted frontend can reach it.
+# Purpose: serve one directory of static files on a single domain, terminated
+# with a Let's Encrypt certificate.
 #
-#   Usage (on the VPS):
+#   Usage (on the server):
 #     sudo bash nginx-setup.sh
 #
 #   The script prompts for the domain and email. To skip the prompts:
-#     sudo DOMAIN=api.blockdium.io CERT_EMAIL=ops@example.com bash nginx-setup.sh
+#     sudo DOMAIN=example.com CERT_EMAIL=ops@example.com bash nginx-setup.sh
 #
 #   Requirements: the domain already resolves to this server, and ports 80/443
-#   are open (sudo ufw allow 80,443/tcp).
+#   are open (sudo ufw allow 'Nginx Full').
 #
 # What it does, in order:
 #   1. installs and enables nginx + certbot if missing
-#   2. writes the reverse-proxy vhost and disables the stock default site
-#   3. validates the config, then reloads nginx
-#   4. obtains a Let's Encrypt certificate (--redirect adds HTTP→HTTPS)
+#   2. creates the web root, with a placeholder index.html if it is empty
+#   3. writes the vhost and disables the stock default site
+#   4. validates the config, then reloads nginx
+#   5. obtains a Let's Encrypt certificate (--redirect adds HTTP→HTTPS)
 #
 set -euo pipefail
 
@@ -24,13 +26,11 @@ set -euo pipefail
 # Both values are prompted for when the script runs. Supplying them as
 # environment variables skips the prompts, for unattended provisioning:
 #
-#   sudo DOMAIN=api.blockdium.io CERT_EMAIL=ops@example.com bash nginx-setup.sh
+#   sudo DOMAIN=example.com CERT_EMAIL=ops@example.com bash nginx-setup.sh
 #
 DOMAIN="${DOMAIN:-}"
 CERT_EMAIL="${CERT_EMAIL:-}"
 # -----------------------------------------------------------------------------
-
-UPSTREAM="http://127.0.0.1:8080"      # blockdiumd serve --addr
 
 if [[ $EUID -ne 0 ]]; then
   echo "error: run with sudo" >&2
@@ -38,7 +38,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 if [[ -z "${DOMAIN}" ]]; then
-  read -r -p "Domain (e.g. api.blockdium.io): " DOMAIN
+  read -r -p "Domain (e.g. example.com or sub.example.com): " DOMAIN
 fi
 if [[ -z "${CERT_EMAIL}" ]]; then
   read -r -p "Email for Let's Encrypt: " CERT_EMAIL
@@ -50,6 +50,9 @@ if [[ -z "${DOMAIN}" || -z "${CERT_EMAIL}" ]]; then
 fi
 
 SITE="/etc/nginx/sites-available/${DOMAIN}"
+# Everything this domain serves comes from here. Deploy by copying your build
+# output into it; the vhost points nowhere else.
+WEB_ROOT="/var/www/${DOMAIN}/html"
 
 if ! getent hosts "${DOMAIN}" >/dev/null; then
   echo "error: ${DOMAIN} does not resolve. Add the DNS record and wait for it" >&2
@@ -71,6 +74,29 @@ if ! command -v certbot >/dev/null; then
   apt install -y certbot python3-certbot-nginx
 fi
 
+echo "==> preparing ${WEB_ROOT}"
+mkdir -p "${WEB_ROOT}"
+# An empty root answers the first HTTPS request with 403, which reads as a
+# broken setup, so leave a placeholder until real files are deployed.
+if [[ -z "$(ls -A "${WEB_ROOT}")" ]]; then
+  cat > "${WEB_ROOT}/index.html" <<HTML
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${DOMAIN}</title>
+  </head>
+  <body>
+    <h1>${DOMAIN}</h1>
+    <p>nginx and TLS are configured. Replace this file with your site.</p>
+  </body>
+</html>
+HTML
+fi
+# nginx runs as www-data and must be able to read what it serves.
+chown -R www-data:www-data "/var/www/${DOMAIN}"
+
 echo "==> writing ${SITE}"
 cat > "${SITE}" <<CONF
 server {
@@ -78,23 +104,24 @@ server {
     listen [::]:80;
     server_name ${DOMAIN};
 
-    # Everything except the API is refused, so this host exposes nothing else.
-    location /api/ {
-        proxy_pass ${UPSTREAM}/api/;
-        proxy_http_version 1.1;
-        proxy_set_header Host              \$host;
-        proxy_set_header X-Real-IP         \$remote_addr;
-        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+    root ${WEB_ROOT};
+    index index.html;
 
-        # The API is read-only JSON; long cache TTLs belong to the frontend, not here.
-        proxy_buffering on;
-        proxy_read_timeout 30s;
-    }
-
+    # Static files only: no proxying, no CGI, no autoindex. A path that is not
+    # on disk is a 404 rather than a fall-through to anything else.
     location / {
-        return 404;
+        try_files \$uri \$uri/ =404;
     }
+
+    # Never hand out dotfiles (.env, .git, ...).
+    location ~ /\. {
+        deny all;
+    }
+
+    # Compress the types that actually benefit; images and woff2 are already
+    # compact.
+    gzip on;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
 }
 CONF
 
@@ -120,16 +147,23 @@ cat <<DONE
 
 Done.
 
-  API through TLS:  https://${DOMAIN}/api/v1/capabilities
-  Anything else:    https://${DOMAIN}/  ->  404
+  Site:      https://${DOMAIN}/
+  Web root:  ${WEB_ROOT}
 
-Check the proxy is serving:
+Check it is serving:
 
   systemctl status nginx
-  curl -i https://${DOMAIN}/api/v1/capabilities
+  curl -I https://${DOMAIN}/
 
-If that returns 502, the API is not running:
+Deploy files by copying them into the web root, e.g.
 
-  systemctl status blockdium-api
-  journalctl -u blockdium-api -n 30
+  sudo rsync -a --delete ./dist/ ${WEB_ROOT}/
+
+If that returns 403, nginx cannot read the files:
+
+  sudo chown -R www-data:www-data /var/www/${DOMAIN}
+
+Certbot renews the certificate on its own timer:
+
+  systemctl list-timers | grep certbot
 DONE
