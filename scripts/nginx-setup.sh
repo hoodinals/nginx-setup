@@ -30,6 +30,9 @@ set -euo pipefail
 #
 DOMAIN="${DOMAIN:-}"
 CERT_EMAIL="${CERT_EMAIL:-}"
+
+# Local service to proxy to (loopback only, never exposed directly).
+UPSTREAM="http://127.0.0.1:8080"
 # -----------------------------------------------------------------------------
 
 if [[ $EUID -ne 0 ]]; then
